@@ -1,0 +1,100 @@
+name: Daily Horizon Summary
+
+on:
+  schedule:
+    # GitHub scheduled workflows use UTC. 23:00 UTC is 07:00 Asia/Shanghai.
+    - cron: '0 23 * * *'
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Fetch window in hours'
+        required: false
+        default: '24'
+
+concurrency:
+  group: horizon-pages
+  cancel-in-progress: false
+
+jobs:
+  daily-summary:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Needed to commit history and push gh-pages
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.26"
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Prepare GitHub Actions config
+        run: cp data/config.github.json data/config.json
+
+      - name: Start OpenCode relay
+        env:
+          OPENCODE_ACCESS_TOKEN: ${{ secrets.OPENCODE_ACCESS_TOKEN }}
+          OPENCODE_SESSION_ID: horizon-github-actions
+        run: |
+          nohup uv run python scripts/opencode_relay.py > relay.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/health >/dev/null; then
+              echo "Relay is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Relay failed to start:"
+          cat relay.log
+          exit 1
+
+      - name: Run Horizon
+        env:
+          OPENCODE_RELAY_KEY: local-relay
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOURS: ${{ inputs.hours || '24' }}
+        run: uv run horizon --hours "$HOURS"
+
+      - name: Set current date as environment variable
+        run: echo "DATE=$(date +'%Y-%m-%d')" >> "$GITHUB_ENV"
+
+      - name: Prepare monthly language indexes
+        run: bash scripts/pages-language-index.sh --include-published
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./docs
+          keep_files: true  # Keep existing summaries on gh-pages branch
+          commit_message: "📰 Daily Summary: ${{ env.DATE }}"
+          publish_branch: gh-pages
+          enable_jekyll: true
+
+      - name: Persist digest history
+        if: always() && hashFiles('data/summaries/horizon-*.md') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f data/summaries/horizon-*.md
+          if git diff --cached --quiet; then
+            echo "No new summaries to persist."
+          else
+            git commit -m "Update digest history $(date -u +%F)"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Stop relay
+        if: always()
+        run: pkill -f scripts/opencode_relay.py || true
